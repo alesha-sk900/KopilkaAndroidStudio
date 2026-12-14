@@ -27,6 +27,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
@@ -146,6 +147,8 @@ private fun KopilkaApp(store: KopilkaStore) {
     var showAdd by remember { mutableStateOf(false) }
     var operationError by remember { mutableStateOf<String?>(null) }
     var editGoal by remember { mutableStateOf(false) }
+    var editingOperation by remember { mutableStateOf<Operation?>(null) }
+
 
     val monthOps = operations.filter { sameMonth(it.date, System.currentTimeMillis()) }
     val monthSpent = monthOps.filter { it.type == OpType.EXPENSE }.sumOf { it.amount }
@@ -166,7 +169,7 @@ private fun KopilkaApp(store: KopilkaStore) {
         ) { padding ->
             when (tab) {
                 0 -> HomeScreen(goal, remaining, operations, monthSpent, monthlyLimit, padding, onAdd = { showAdd = true }, onGoal = { editGoal = true })
-                1 -> OperationsScreen(operations, padding, onDelete = { id ->
+                1 -> OperationsScreen(operations, padding, onEdit = { editingOperation = it }, onDelete = { id ->
                     val old = operations.firstOrNull { it.id == id }
                     if (old != null) {
                         val correctedBalance = when (old.type) {
@@ -188,26 +191,50 @@ private fun KopilkaApp(store: KopilkaStore) {
         }
     }
 
-    if (showAdd) {
-        AddOperationDialog(errorMessage = operationError, onDismiss = { showAdd = false; operationError = null }, onSave = { op ->
-            val invalidWithdrawal = op.type == OpType.WITHDRAWAL && op.amount > goal.saved
-            val invalidDeposit = op.type == OpType.DEPOSIT && op.amount.toLong() + goal.saved > Int.MAX_VALUE
-            if (invalidWithdrawal || invalidDeposit) {
-                operationError = if (invalidWithdrawal) "Снятие превышает текущие накопления (${goal.saved} ₽)." else "Сумма превышает допустимый баланс."
-            } else {
+    if (showAdd || editingOperation != null) {
+        val originalOperation = editingOperation
+        AddOperationDialog(
+            initialOperation = originalOperation,
+            errorMessage = operationError,
+            onDismiss = {
+                showAdd = false
+                editingOperation = null
                 operationError = null
-                val updatedBalance = when (op.type) {
-                    OpType.DEPOSIT -> goal.saved + op.amount
-                    OpType.WITHDRAWAL -> goal.saved - op.amount
+            },
+            onSave = { op ->
+                val balanceBeforeOperation = if (originalOperation == null) goal.saved else when (originalOperation.type) {
+                    OpType.DEPOSIT -> (goal.saved - originalOperation.amount).coerceAtLeast(0)
+                    OpType.WITHDRAWAL -> (goal.saved.toLong() + originalOperation.amount)
+                        .coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
                     else -> goal.saved
                 }
-                goal = goal.copy(saved = updatedBalance)
-                store.saveGoal(goal)
-                operations = (operations + op).sortedByDescending { it.date }
-                store.saveOperations(operations)
-                showAdd = false
+                val invalidWithdrawal = op.type == OpType.WITHDRAWAL && op.amount > balanceBeforeOperation
+                val invalidDeposit = op.type == OpType.DEPOSIT &&
+                    op.amount.toLong() + balanceBeforeOperation > Int.MAX_VALUE
+                if (invalidWithdrawal || invalidDeposit) {
+                    operationError = if (invalidWithdrawal) "Снятие превышает доступные накопления."
+                    else "Сумма превышает допустимый баланс."
+                } else {
+                    operationError = null
+                    val updatedBalance = when (op.type) {
+                        OpType.DEPOSIT -> balanceBeforeOperation + op.amount
+                        OpType.WITHDRAWAL -> balanceBeforeOperation - op.amount
+                        else -> balanceBeforeOperation
+                    }
+                    goal = goal.copy(saved = updatedBalance)
+                    store.saveGoal(goal)
+                    operations = if (originalOperation == null) {
+                        (operations + op).sortedByDescending { it.date }
+                    } else {
+                        operations.map { if (it.id == originalOperation.id) op else it }
+                            .sortedByDescending { it.date }
+                    }
+                    store.saveOperations(operations)
+                    showAdd = false
+                    editingOperation = null
+                }
             }
-        })
+        )
     }
     if (editGoal) {
         GoalDialog(goal, onDismiss = { editGoal = false }, onSave = { goal = it; store.saveGoal(it); editGoal = false })
@@ -226,23 +253,53 @@ private fun KopilkaApp(store: KopilkaStore) {
     ScreenColumn("Копилка", padding) {
         Text("Твоя цель становится ближе", color = Muted, fontSize = 14.sp)
         Spacer(Modifier.height(14.dp))
-        Card(colors = CardDefaults.cardColors(containerColor = Chocolate), shape = RoundedCornerShape(24.dp), modifier = Modifier.fillMaxWidth()) {
-            Column(Modifier.padding(20.dp)) {
-                Text(goal.name, color = Color(0xFFE8D7C8), fontSize = 14.sp)
-                Spacer(Modifier.height(8.dp))
-                Text(money(goal.saved), color = Color.White, fontSize = 31.sp, fontWeight = FontWeight.Bold)
-                Text("из ${money(goal.price)}", color = Color(0xFFD8C4B5), fontSize = 14.sp)
-                Spacer(Modifier.height(16.dp))
+        Card(
+            colors = CardDefaults.cardColors(containerColor = Color.Transparent),
+            shape = RoundedCornerShape(24.dp),
+            elevation = CardDefaults.cardElevation(defaultElevation = 4.dp),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(
+                Modifier.fillMaxWidth()
+                    .background(Brush.linearGradient(listOf(Chocolate, Brown)), RoundedCornerShape(24.dp))
+                    .padding(20.dp)
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text("ТВОЯ ЦЕЛЬ", color = Color(0xFFE8D7C8), fontSize = 11.sp, letterSpacing = 1.4.sp)
+                        Spacer(Modifier.height(5.dp))
+                        Text(goal.name, color = Color.White, fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
+                    }
+                    Box(
+                        Modifier.size(44.dp).background(Color(0x33FFFFFF), CircleShape),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text("₽", color = Color.White, fontSize = 22.sp, fontWeight = FontWeight.Bold)
+                    }
+                }
+                Spacer(Modifier.height(18.dp))
+                Text(money(goal.saved), color = Color.White, fontSize = 34.sp, fontWeight = FontWeight.Bold)
+                Text("из " + money(goal.price), color = Color(0xFFD8C4B5), fontSize = 14.sp)
+                Spacer(Modifier.height(18.dp))
                 val progress = if (goal.price > 0) (goal.saved.toFloat() / goal.price).coerceIn(0f, 1f) else 0f
-                LinearProgressIndicator(progress = { progress }, modifier = Modifier.fillMaxWidth().height(9.dp), color = Color(0xFFE1A184), trackColor = Color(0xFF70584B))
-                Spacer(Modifier.height(8.dp))
-                Text("Осталось ${money(remaining)} · ${(progress * 100).toInt()}%", color = Color(0xFFE8D7C8), fontSize = 12.sp)
+                LinearProgressIndicator(
+                    progress = { progress },
+                    modifier = Modifier.fillMaxWidth().height(9.dp),
+                    color = Color(0xFFE1A184),
+                    trackColor = Color(0x6670584B)
+                )
+                Spacer(Modifier.height(9.dp))
+                Text(
+                    "Осталось " + money(remaining) + " · " + (progress * 100).toInt() + "%",
+                    color = Color(0xFFE8D7C8),
+                    fontSize = 12.sp
+                )
             }
         }
         Spacer(Modifier.height(14.dp))
         Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            ActionTile("Добавить запись", "Доход или расход", Modifier.weight(1f), onAdd)
-            ActionTile("Изменить цель", "Сумма и название", Modifier.weight(1f), onGoal)
+            ActionTile("Добавить запись", "Доход или расход", "＋", Modifier.weight(1f), onAdd)
+            ActionTile("Изменить цель", "Сумма и название", "◎", Modifier.weight(1f), onGoal)
         }
         Spacer(Modifier.height(20.dp))
         Text("Этот месяц", fontSize = 19.sp, fontWeight = FontWeight.Bold, color = Chocolate)
@@ -259,16 +316,48 @@ private fun KopilkaApp(store: KopilkaStore) {
     }
 }
 
-@Composable private fun ActionTile(title: String, subtitle: String, modifier: Modifier, onClick: () -> Unit) {
-    Card(modifier.clickable(onClick = onClick), colors = CardDefaults.cardColors(containerColor = Paper), shape = RoundedCornerShape(18.dp)) {
-        Column(Modifier.padding(14.dp)) { Text(title, color = Chocolate, fontWeight = FontWeight.SemiBold); Spacer(Modifier.height(4.dp)); Text(subtitle, color = Muted, fontSize = 12.sp) }
+@Composable private fun ActionTile(title: String, subtitle: String, symbol: String, modifier: Modifier, onClick: () -> Unit) {
+    Card(
+        modifier.clickable(onClick = onClick),
+        colors = CardDefaults.cardColors(containerColor = Paper),
+        shape = RoundedCornerShape(20.dp),
+        elevation = CardDefaults.cardElevation(defaultElevation = 2.dp)
+    ) {
+        Row(
+            Modifier.fillMaxWidth().padding(14.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Box(
+                Modifier.size(36.dp).background(PaleTerracotta, CircleShape),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(symbol, color = Terracotta, fontSize = 21.sp, fontWeight = FontWeight.Bold)
+            }
+            Spacer(Modifier.width(10.dp))
+            Column {
+                Text(title, color = Chocolate, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
+                Spacer(Modifier.height(4.dp))
+                Text(subtitle, color = Muted, fontSize = 11.sp)
+            }
+        }
     }
 }
-@Composable private fun MetricCard(title: String, value: String, modifier: Modifier, color: Color) {
-    Card(modifier, colors = CardDefaults.cardColors(containerColor = Paper), shape = RoundedCornerShape(18.dp)) { Column(Modifier.padding(14.dp)) { Text(title, color = Muted, fontSize = 12.sp); Spacer(Modifier.height(5.dp)); Text(value, color = color, fontWeight = FontWeight.Bold, fontSize = 19.sp) } }
-}
 
-@Composable private fun OperationsScreen(operations: List<Operation>, padding: PaddingValues, onDelete: (Long) -> Unit, onAdd: () -> Unit) {
+@Composable private fun MetricCard(title: String, value: String, modifier: Modifier, color: Color) {
+    Card(
+        modifier,
+        colors = CardDefaults.cardColors(containerColor = Paper),
+        shape = RoundedCornerShape(18.dp),
+        elevation = CardDefaults.cardElevation(defaultElevation = 2.dp)
+    ) {
+        Column(Modifier.padding(14.dp)) {
+            Text(title, color = Muted, fontSize = 12.sp)
+            Spacer(Modifier.height(5.dp))
+            Text(value, color = color, fontWeight = FontWeight.Bold, fontSize = 19.sp)
+        }
+    }
+}
+@Composable private fun OperationsScreen(operations: List<Operation>, padding: PaddingValues, onEdit: (Operation) -> Unit, onDelete: (Long) -> Unit, onAdd: () -> Unit) {
     ScreenColumn("Операции", padding) {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween, modifier = Modifier.fillMaxWidth()) { Text("История доходов и расходов", color = Muted, fontSize = 13.sp); Text("+ Добавить", color = Terracotta, fontWeight = FontWeight.Bold, modifier = Modifier.clickable(onClick = onAdd)) }
         Spacer(Modifier.height(12.dp))
@@ -276,7 +365,10 @@ private fun KopilkaApp(store: KopilkaStore) {
         operations.forEach { op ->
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Box(Modifier.weight(1f)) { OperationRow(op) }
-                Text("Удалить", color = Red, fontSize = 12.sp, modifier = Modifier.clickable { onDelete(op.id) }.padding(start = 8.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("Изменить", color = Terracotta, fontSize = 12.sp, modifier = Modifier.clickable { onEdit(op) })
+                    Text("Удалить", color = Red, fontSize = 12.sp, modifier = Modifier.clickable { onDelete(op.id) })
+                }
             }
         }
     }
@@ -291,7 +383,7 @@ private fun KopilkaApp(store: KopilkaStore) {
         OpType.INCOME, OpType.DEPOSIT -> Green
         OpType.EXPENSE, OpType.WITHDRAWAL -> Red
     }
-    Card(colors = CardDefaults.cardColors(containerColor = Paper), shape = RoundedCornerShape(16.dp), modifier = Modifier.fillMaxWidth().padding(vertical = 3.dp)) {
+    Card(colors = CardDefaults.cardColors(containerColor = Paper), shape = RoundedCornerShape(16.dp), elevation = CardDefaults.cardElevation(defaultElevation = 1.dp), modifier = Modifier.fillMaxWidth().padding(vertical = 3.dp)) {
         Row(Modifier.padding(13.dp), verticalAlignment = Alignment.CenterVertically) {
             Box(Modifier.size(38.dp).background(PaleTerracotta, CircleShape), contentAlignment = Alignment.Center) { Text(when(op.type) { OpType.INCOME -> "↗"; OpType.EXPENSE -> "↘"; OpType.DEPOSIT -> "+"; OpType.WITHDRAWAL -> "−" }, color = Terracotta, fontWeight = FontWeight.Bold, fontSize = 18.sp) }
             Spacer(Modifier.width(10.dp))
@@ -396,11 +488,11 @@ private fun KopilkaApp(store: KopilkaStore) {
 }
 
 @OptIn(ExperimentalLayoutApi::class)
-@Composable private fun AddOperationDialog(errorMessage: String?, onDismiss: () -> Unit, onSave: (Operation) -> Unit) {
-    var type by remember { mutableStateOf(OpType.EXPENSE) }
-    var amount by remember { mutableStateOf("") }
-    var category by remember { mutableStateOf("Покупки") }
-    var comment by remember { mutableStateOf("") }
+@Composable private fun AddOperationDialog(initialOperation: Operation?, errorMessage: String?, onDismiss: () -> Unit, onSave: (Operation) -> Unit) {
+    var type by remember(initialOperation?.id) { mutableStateOf(initialOperation?.type ?: OpType.EXPENSE) }
+    var amount by remember(initialOperation?.id) { mutableStateOf(initialOperation?.amount?.toString() ?: "") }
+    var category by remember(initialOperation?.id) { mutableStateOf(initialOperation?.category ?: "Покупки") }
+    var comment by remember(initialOperation?.id) { mutableStateOf(initialOperation?.comment ?: "") }
     val categories = when (type) {
         OpType.INCOME -> listOf("Карманные деньги", "Подработка", "Подарок", "Другое")
         OpType.EXPENSE -> listOf("Покупки", "Еда", "Транспорт", "Развлечения", "Учёба", "Другое")
@@ -410,7 +502,7 @@ private fun KopilkaApp(store: KopilkaStore) {
     AlertDialog(
         onDismissRequest = onDismiss,
         containerColor = Paper,
-        title = { Text("Новая операция", color = Chocolate, fontWeight = FontWeight.Bold) },
+        title = { Text(if (initialOperation == null) "Новая операция" else "Редактировать операцию", color = Chocolate, fontWeight = FontWeight.Bold) },
         text = {
             Column(
                 modifier = Modifier.fillMaxWidth().heightIn(max = 440.dp).verticalScroll(rememberScrollState()),
@@ -481,8 +573,11 @@ private fun KopilkaApp(store: KopilkaStore) {
         confirmButton = {
             TextButton(onClick = {
                 val value = amount.toIntOrNull()
-                if (value != null && value > 0) onSave(Operation(System.currentTimeMillis(), type, value, category, comment, System.currentTimeMillis()))
-            }) { Text("Сохранить", color = Terracotta) }
+                if (value != null && value > 0) {
+                    val now = System.currentTimeMillis()
+                    onSave(Operation(initialOperation?.id ?: now, type, value, category, comment, initialOperation?.date ?: now))
+                }
+            }) { Text(if (initialOperation == null) "Сохранить" else "Сохранить изменения", color = Terracotta) }
         },
         dismissButton = { TextButton(onClick = onDismiss) { Text("Отмена", color = Muted) } }
     )
