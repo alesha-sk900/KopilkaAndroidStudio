@@ -20,6 +20,7 @@ import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Analytics
 import androidx.compose.material.icons.filled.EmojiEvents
 import androidx.compose.material.icons.filled.Home
+import androidx.compose.material.icons.filled.Palette
 import androidx.compose.material.icons.filled.Savings
 import androidx.compose.material.icons.filled.SwapHoriz
 import androidx.compose.material3.*
@@ -40,26 +41,79 @@ import java.util.Calendar
 import java.util.Locale
 import kotlin.math.ceil
 
-private val Cream = Color(0xFFF7F1E8)
-private val Paper = Color(0xFFFFFCF7)
-private val Chocolate = Color(0xFF493329)
-private val Brown = Color(0xFF765342)
-private val Terracotta = Color(0xFFB9674D)
-private val PaleTerracotta = Color(0xFFF1DED4)
-private val Muted = Color(0xFF8A7A70)
-private val Line = Color(0xFFE8DED2)
-private val Green = Color(0xFF607B5A)
-private val Red = Color(0xFFB85C50)
+private data class KopilkaPalette(
+    val background: Color,
+    val surface: Color,
+    val text: Color,
+    val secondaryText: Color,
+    val primary: Color,
+    val softPrimary: Color,
+    val muted: Color,
+    val outline: Color,
+    val green: Color,
+    val red: Color
+)
 
+private enum class KopilkaTheme(val title: String, val description: String) {
+    CARAMEL("Карамель", "Тёплый уютный тон"),
+    MIDNIGHT("Ночной город", "Контрастный тёмный стиль"),
+    LAVENDER("Лаванда", "Мягкий фиолетовый акцент");
+
+    val palette: KopilkaPalette
+        get() = when (this) {
+            CARAMEL -> KopilkaPalette(
+                Color(0xFFF6F0E7), Color(0xFFFFFCF7), Color(0xFF493329), Color(0xFF765342),
+                Color(0xFFB9674D), Color(0xFFF1DED4), Color(0xFF8A7A70), Color(0xFFE8DED2),
+                Color(0xFF607B5A), Color(0xFFB85C50)
+            )
+            MIDNIGHT -> KopilkaPalette(
+                Color(0xFF11131B), Color(0xFF1C1F2B), Color(0xFFF4F0FA), Color(0xFFC0B4D3),
+                Color(0xFFBE83FF), Color(0xFF3B2E50), Color(0xFFAAA3B5), Color(0xFF383441),
+                Color(0xFF8BCB9A), Color(0xFFFF8795)
+            )
+            LAVENDER -> KopilkaPalette(
+                Color(0xFFF5F0FA), Color(0xFFFFFBFF), Color(0xFF3E334A), Color(0xFF695B80),
+                Color(0xFF8D65C7), Color(0xFFE8DDF5), Color(0xFF857B90), Color(0xFFE5DAED),
+                Color(0xFF57846B), Color(0xFFBE5C6E)
+            )
+        }
+}
+
+private val LocalKopilkaPalette = staticCompositionLocalOf { KopilkaTheme.CARAMEL.palette }
+private val Cream: Color
+    @Composable @ReadOnlyComposable get() = LocalKopilkaPalette.current.background
+private val Paper: Color
+    @Composable @ReadOnlyComposable get() = LocalKopilkaPalette.current.surface
+private val Chocolate: Color
+    @Composable @ReadOnlyComposable get() = LocalKopilkaPalette.current.text
+private val Brown: Color
+    @Composable @ReadOnlyComposable get() = LocalKopilkaPalette.current.secondaryText
+private val Terracotta: Color
+    @Composable @ReadOnlyComposable get() = LocalKopilkaPalette.current.primary
+private val PaleTerracotta: Color
+    @Composable @ReadOnlyComposable get() = LocalKopilkaPalette.current.softPrimary
+private val Muted: Color
+    @Composable @ReadOnlyComposable get() = LocalKopilkaPalette.current.muted
+private val Line: Color
+    @Composable @ReadOnlyComposable get() = LocalKopilkaPalette.current.outline
+private val Green: Color
+    @Composable @ReadOnlyComposable get() = LocalKopilkaPalette.current.green
+private val Red: Color
+    @Composable @ReadOnlyComposable get() = LocalKopilkaPalette.current.red
 private enum class OpType(val title: String) { INCOME("Доход"), EXPENSE("Расход"), DEPOSIT("Пополнение"), WITHDRAWAL("Снятие") }
 private data class Operation(
     val id: Long, val type: OpType, val amount: Int, val category: String,
-    val comment: String, val date: Long
+    val comment: String, val date: Long, val goalId: Long = 1L
 )
-private data class Goal(val name: String = "Новая цель", val price: Int = 15000, val saved: Int = 2500)
+private data class Goal(val name: String = "Новая цель", val price: Int = 15000, val saved: Int = 2500, val id: Long = 1L)
 
 private class KopilkaStore(context: Context) {
     private val prefs = context.getSharedPreferences("kopilka", Context.MODE_PRIVATE)
+    fun loadTheme(): KopilkaTheme = prefs.getString("theme", KopilkaTheme.CARAMEL.name)
+        ?.let { name -> KopilkaTheme.values().firstOrNull { it.name == name } }
+        ?: KopilkaTheme.CARAMEL
+    fun saveTheme(theme: KopilkaTheme) { prefs.edit().putString("theme", theme.name).apply() }
+
     fun loadGoal(): Goal = Goal(
         prefs.getString("goal_name", "Новая цель") ?: "Новая цель",
         prefs.getInt("goal_price", 15000), prefs.getInt("goal_saved", 2500)
@@ -94,13 +148,48 @@ private class KopilkaStore(context: Context) {
         return goal
     }
 
+    fun loadGoals(): List<Goal> {
+        val raw = prefs.getString("goals", null)
+        if (raw.isNullOrBlank()) {
+            val migrated = loadGoalWithMigration().copy(id = 1L)
+            saveGoals(listOf(migrated))
+            return listOf(migrated)
+        }
+        return try {
+            val array = JSONArray(raw)
+            (0 until array.length()).map { index ->
+                val item = array.getJSONObject(index)
+                Goal(
+                    name = item.optString("name", "Новая цель"),
+                    price = item.optInt("price", 15000).coerceAtLeast(1),
+                    saved = item.optInt("saved", 0).coerceAtLeast(0),
+                    id = item.optLong("id", index.toLong() + 1L)
+                )
+            }.ifEmpty { listOf(loadGoalWithMigration().copy(id = 1L)) }
+        } catch (_: Exception) {
+            listOf(loadGoalWithMigration().copy(id = 1L))
+        }
+    }
+
+    fun saveGoals(goals: List<Goal>) {
+        val array = JSONArray()
+        goals.forEach { goal ->
+            array.put(JSONObject().put("id", goal.id).put("name", goal.name)
+                .put("price", goal.price).put("saved", goal.saved))
+        }
+        prefs.edit().putString("goals", array.toString()).apply()
+    }
+
+    fun loadSelectedGoalId(fallback: Long): Long =
+        prefs.getLong("selected_goal_id", fallback).takeIf { id -> id > 0L } ?: fallback
+    fun saveSelectedGoalId(id: Long) { prefs.edit().putLong("selected_goal_id", id).apply() }
     fun loadLimit(): Int = prefs.getInt("monthly_limit", 5000)
     fun saveLimit(value: Int) { prefs.edit().putInt("monthly_limit", value).apply() }
     fun loadPlannedIncome(): Int = prefs.getInt("planned_income", 0)
     fun savePlannedIncome(value: Int) { prefs.edit().putInt("planned_income", value).apply() }
     fun loadPlannedExpenses(): Int = prefs.getInt("planned_expenses", 0)
     fun savePlannedExpenses(value: Int) { prefs.edit().putInt("planned_expenses", value).apply() }
-    fun loadOperations(): List<Operation> {
+    fun loadOperations(defaultGoalId: Long): List<Operation> {
         val raw = prefs.getString("operations", "[]") ?: "[]"
         return try {
             val arr = JSONArray(raw)
@@ -115,14 +204,15 @@ private class KopilkaStore(context: Context) {
                         "WITHDRAWAL" -> OpType.WITHDRAWAL
                         else -> OpType.EXPENSE
                     },
-                    o.getInt("amount"), o.optString("category"), o.optString("comment"), o.getLong("date")
+                    o.getInt("amount"), o.optString("category"), o.optString("comment"), o.getLong("date"),
+                    o.optLong("goalId", defaultGoalId)
                 )
             }.sortedByDescending { it.date }
         } catch (_: Exception) { emptyList() }
     }
     fun saveOperations(ops: List<Operation>) {
         val arr = JSONArray()
-        ops.forEach { op -> arr.put(JSONObject().put("id", op.id).put("type", op.type.name).put("amount", op.amount).put("category", op.category).put("comment", op.comment).put("date", op.date)) }
+        ops.forEach { op -> arr.put(JSONObject().put("id", op.id).put("type", op.type.name).put("amount", op.amount).put("category", op.category).put("comment", op.comment).put("date", op.date).put("goalId", op.goalId)) }
         prefs.edit().putString("operations", arr.toString()).apply()
     }
 
@@ -138,8 +228,10 @@ class MainActivity : ComponentActivity() {
 
 @Composable
 private fun KopilkaApp(store: KopilkaStore) {
-    var goal by remember { mutableStateOf(store.loadGoalWithMigration()) }
-    var operations by remember { mutableStateOf(store.loadOperations()) }
+    var goals by remember { mutableStateOf(store.loadGoals()) }
+    var selectedGoalId by remember { mutableLongStateOf(store.loadSelectedGoalId(goals.first().id).takeIf { id -> goals.any { it.id == id } } ?: goals.first().id) }
+    val goal = goals.firstOrNull { it.id == selectedGoalId } ?: goals.first()
+    var operations by remember { mutableStateOf(store.loadOperations(goal.id)) }
     var monthlyLimit by remember { mutableIntStateOf(store.loadLimit()) }
     var plannedIncome by remember { mutableIntStateOf(store.loadPlannedIncome()) }
     var plannedExpenses by remember { mutableIntStateOf(store.loadPlannedExpenses()) }
@@ -147,7 +239,9 @@ private fun KopilkaApp(store: KopilkaStore) {
     var showAdd by remember { mutableStateOf(false) }
     var operationError by remember { mutableStateOf<String?>(null) }
     var editGoal by remember { mutableStateOf(false) }
+    var newGoalDraft by remember { mutableStateOf<Goal?>(null) }
     var editingOperation by remember { mutableStateOf<Operation?>(null) }
+    var selectedTheme by remember { mutableStateOf(store.loadTheme()) }
 
 
     val monthOps = operations.filter { sameMonth(it.date, System.currentTimeMillis()) }
@@ -155,15 +249,36 @@ private fun KopilkaApp(store: KopilkaStore) {
     val actualSavings = goal.saved
     val remaining = (goal.price - actualSavings).coerceAtLeast(0)
 
-    MaterialTheme(colorScheme = lightColorScheme(primary = Terracotta, secondary = Brown, background = Cream, surface = Paper)) {
+    CompositionLocalProvider(LocalKopilkaPalette provides selectedTheme.palette) {
+        val palette = selectedTheme.palette
+        MaterialTheme(
+            colorScheme = lightColorScheme(
+                primary = palette.primary,
+                onPrimary = Color.White,
+                secondary = palette.secondaryText,
+                onSecondary = Color.White,
+                background = palette.background,
+                onBackground = palette.text,
+                surface = palette.surface,
+                onSurface = palette.text,
+                surfaceVariant = palette.softPrimary,
+                onSurfaceVariant = palette.muted,
+                primaryContainer = palette.softPrimary,
+                onPrimaryContainer = palette.text,
+                outline = palette.outline,
+                error = palette.red,
+                onError = Color.White,
+                tertiary = palette.green
+            )
+        ) {
         Scaffold(
             containerColor = Cream,
             floatingActionButton = { if (tab == 1) FloatingActionButton(onClick = { showAdd = true }, containerColor = Terracotta, contentColor = Color.White) { Icon(Icons.Default.Add, "Добавить операцию") } },
             bottomBar = {
                 NavigationBar(containerColor = Paper, contentColor = Chocolate) {
-                    val items = listOf("Главная", "Операции", "План", "Статистика", "Награды")
-                    val icons = listOf(Icons.Default.Home, Icons.Default.SwapHoriz, Icons.Default.Savings, Icons.Default.Analytics, Icons.Default.EmojiEvents)
-                    items.forEachIndexed { index, label -> NavigationBarItem(selected = tab == index, onClick = { tab = index }, icon = { Icon(icons[index], label) }, label = { Text(label, fontSize = 10.sp, maxLines = 1, softWrap = false) }, colors = NavigationBarItemDefaults.colors(selectedIconColor = Terracotta, selectedTextColor = Terracotta, indicatorColor = PaleTerracotta)) }
+                    val items = listOf("Домой", "Операции", "План", "Статы", "Награды", "Темы")
+                    val icons = listOf(Icons.Default.Home, Icons.Default.SwapHoriz, Icons.Default.Savings, Icons.Default.Analytics, Icons.Default.EmojiEvents, Icons.Default.Palette)
+                    items.forEachIndexed { index, label -> NavigationBarItem(selected = tab == index, onClick = { tab = index }, icon = { Icon(icons[index], label) }, label = { Text(label, fontSize = 9.sp, maxLines = 1, softWrap = false) }, colors = NavigationBarItemDefaults.colors(selectedIconColor = Terracotta, selectedTextColor = Terracotta, indicatorColor = PaleTerracotta)) }
                 }
             }
         ) { padding ->
@@ -172,29 +287,43 @@ private fun KopilkaApp(store: KopilkaStore) {
                 1 -> OperationsScreen(operations, padding, onEdit = { editingOperation = it }, onDelete = { id ->
                     val old = operations.firstOrNull { it.id == id }
                     if (old != null) {
+                        val affectedGoal = goals.firstOrNull { it.id == old.goalId } ?: goal
                         val correctedBalance = when (old.type) {
-                            OpType.DEPOSIT -> (goal.saved - old.amount).coerceAtLeast(0)
-                            OpType.WITHDRAWAL -> (goal.saved.toLong() + old.amount).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
-                            else -> goal.saved
+                            OpType.DEPOSIT -> (affectedGoal.saved - old.amount).coerceAtLeast(0)
+                            OpType.WITHDRAWAL -> (affectedGoal.saved.toLong() + old.amount).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+                            else -> affectedGoal.saved
                         }
-                        goal = goal.copy(saved = correctedBalance)
-                        store.saveGoal(goal)
+                        goals = goals.map { if (it.id == affectedGoal.id) affectedGoal.copy(saved = correctedBalance) else it }
+                        store.saveGoals(goals)
                         operations = operations.filterNot { it.id == id }
                         store.saveOperations(operations)
                     }
                 }, onAdd = { showAdd = true })
-                2 -> PlanScreen(goal, remaining, operations, plannedIncome, plannedExpenses, padding, onEdit = { editGoal = true }, onPlanChange = { income, expenses -> plannedIncome = income; plannedExpenses = expenses; store.savePlannedIncome(income); store.savePlannedExpenses(expenses) })
+                2 -> PlanScreen(
+                    goal, goals, selectedGoalId, remaining, operations, plannedIncome, plannedExpenses, padding,
+                    onSelectGoal = { id -> selectedGoalId = id; store.saveSelectedGoalId(id) },
+                    onAddGoal = { newGoalDraft = Goal(name = "", price = 15000, saved = 0, id = (goals.maxOfOrNull { it.id } ?: 0L) + 1L) },
+                    onEdit = { editGoal = true },
+                    onPlanChange = { income, expenses -> plannedIncome = income; plannedExpenses = expenses; store.savePlannedIncome(income); store.savePlannedExpenses(expenses) }
+                )
                 3 -> StatsScreen(operations, monthSpent, monthlyLimit, padding, onLimit = { monthlyLimit = it; store.saveLimit(it) })
                 4 -> AchievementsScreen(goal, operations, padding)
-                else -> AchievementsScreen(goal, operations, padding)
+                5 -> ThemeScreen(selectedTheme, padding) { theme ->
+                    selectedTheme = theme
+                    store.saveTheme(theme)
+                }
+                else -> HomeScreen(goal, remaining, operations, monthSpent, monthlyLimit, padding, onAdd = { showAdd = true }, onGoal = { editGoal = true })
             }
         }
     }
 
     if (showAdd || editingOperation != null) {
         val originalOperation = editingOperation
+        val operationGoalId = originalOperation?.goalId ?: selectedGoalId
+        val operationGoal = goals.firstOrNull { it.id == operationGoalId } ?: goal
         AddOperationDialog(
             initialOperation = originalOperation,
+            goalId = operationGoalId,
             errorMessage = operationError,
             onDismiss = {
                 showAdd = false
@@ -202,17 +331,17 @@ private fun KopilkaApp(store: KopilkaStore) {
                 operationError = null
             },
             onSave = { op ->
-                val balanceBeforeOperation = if (originalOperation == null) goal.saved else when (originalOperation.type) {
-                    OpType.DEPOSIT -> (goal.saved - originalOperation.amount).coerceAtLeast(0)
-                    OpType.WITHDRAWAL -> (goal.saved.toLong() + originalOperation.amount)
+                val balanceBeforeOperation = if (originalOperation == null) operationGoal.saved else when (originalOperation.type) {
+                    OpType.DEPOSIT -> (operationGoal.saved - originalOperation.amount).coerceAtLeast(0)
+                    OpType.WITHDRAWAL -> (operationGoal.saved.toLong() + originalOperation.amount)
                         .coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
-                    else -> goal.saved
+                    else -> operationGoal.saved
                 }
                 val invalidWithdrawal = op.type == OpType.WITHDRAWAL && op.amount > balanceBeforeOperation
                 val invalidDeposit = op.type == OpType.DEPOSIT &&
                     op.amount.toLong() + balanceBeforeOperation > Int.MAX_VALUE
                 if (invalidWithdrawal || invalidDeposit) {
-                    operationError = if (invalidWithdrawal) "Снятие превышает доступные накопления."
+                    operationError = if (invalidWithdrawal) "Снятие превышает накопления этой цели."
                     else "Сумма превышает допустимый баланс."
                 } else {
                     operationError = null
@@ -221,8 +350,8 @@ private fun KopilkaApp(store: KopilkaStore) {
                         OpType.WITHDRAWAL -> balanceBeforeOperation - op.amount
                         else -> balanceBeforeOperation
                     }
-                    goal = goal.copy(saved = updatedBalance)
-                    store.saveGoal(goal)
+                    goals = goals.map { if (it.id == operationGoalId) it.copy(saved = updatedBalance) else it }
+                    store.saveGoals(goals)
                     operations = if (originalOperation == null) {
                         (operations + op).sortedByDescending { it.date }
                     } else {
@@ -237,7 +366,21 @@ private fun KopilkaApp(store: KopilkaStore) {
         )
     }
     if (editGoal) {
-        GoalDialog(goal, onDismiss = { editGoal = false }, onSave = { goal = it; store.saveGoal(it); editGoal = false })
+        GoalDialog(goal, onDismiss = { editGoal = false }, onSave = { updated ->
+            goals = goals.map { if (it.id == goal.id) updated else it }
+            store.saveGoals(goals)
+            editGoal = false
+        })
+    }
+    newGoalDraft?.let { draft ->
+        GoalDialog(draft, isNew = true, onDismiss = { newGoalDraft = null }, onSave = { added ->
+            goals = goals + added
+            selectedGoalId = added.id
+            store.saveGoals(goals)
+            store.saveSelectedGoalId(added.id)
+            newGoalDraft = null
+        })
+    }
     }
 }
 
@@ -357,6 +500,53 @@ private fun KopilkaApp(store: KopilkaStore) {
         }
     }
 }
+@Composable private fun ThemeScreen(selectedTheme: KopilkaTheme, padding: PaddingValues, onSelect: (KopilkaTheme) -> Unit) {
+    ScreenColumn("Выбери тему", padding) {
+        Text("Настрой настроение своей копилки", color = Muted, fontSize = 14.sp)
+        Spacer(Modifier.height(8.dp))
+        Text("Выбор сохранится на этом устройстве", color = Muted, fontSize = 12.sp)
+        Spacer(Modifier.height(18.dp))
+        KopilkaTheme.values().forEach { theme ->
+            val colors = theme.palette
+            val selected = theme == selectedTheme
+            Card(
+                modifier = Modifier.fillMaxWidth().padding(bottom = 12.dp).clickable { onSelect(theme) },
+                colors = CardDefaults.cardColors(containerColor = if (selected) colors.softPrimary else colors.surface),
+                shape = RoundedCornerShape(24.dp),
+                elevation = CardDefaults.cardElevation(defaultElevation = if (selected) 4.dp else 1.dp)
+            ) {
+                Column(Modifier.padding(18.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f)) {
+                            Text(theme.title, color = colors.text, fontSize = 18.sp, fontWeight = FontWeight.Bold)
+                            Spacer(Modifier.height(4.dp))
+                            Text(theme.description, color = colors.muted, fontSize = 12.sp)
+                        }
+                        if (selected) {
+                            Box(
+                                Modifier.background(colors.primary, RoundedCornerShape(50))
+                                    .padding(horizontal = 12.dp, vertical = 7.dp)
+                            ) {
+                                Text("Выбрана", color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                            }
+                        }
+                    }
+                    Spacer(Modifier.height(16.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        listOf(colors.background, colors.surface, colors.primary, colors.text).forEach { swatch ->
+                            Box(
+                                Modifier.weight(1f).height(16.dp)
+                                    .background(swatch, RoundedCornerShape(50))
+                            )
+                        }
+                    }
+                }
+            }
+        }
+        Spacer(Modifier.height(4.dp))
+        Text("Подсказка: «Ночной город» комфортнее вечером", color = Muted, fontSize = 12.sp)
+    }
+}
 @Composable private fun OperationsScreen(operations: List<Operation>, padding: PaddingValues, onEdit: (Operation) -> Unit, onDelete: (Long) -> Unit, onAdd: () -> Unit) {
     ScreenColumn("Операции", padding) {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween, modifier = Modifier.fillMaxWidth()) { Text("История доходов и расходов", color = Muted, fontSize = 13.sp); Text("+ Добавить", color = Terracotta, fontWeight = FontWeight.Bold, modifier = Modifier.clickable(onClick = onAdd)) }
@@ -393,10 +583,32 @@ private fun KopilkaApp(store: KopilkaStore) {
     }
 }
 
-@Composable private fun PlanScreen(goal: Goal, remaining: Int, operations: List<Operation>, plannedIncome: Int, plannedExpenses: Int, padding: PaddingValues, onEdit: () -> Unit, onPlanChange: (Int, Int) -> Unit) {
+@Composable private fun PlanScreen(goal: Goal, goals: List<Goal>, selectedGoalId: Long, remaining: Int, operations: List<Operation>, plannedIncome: Int, plannedExpenses: Int, padding: PaddingValues, onSelectGoal: (Long) -> Unit, onAddGoal: () -> Unit, onEdit: () -> Unit, onPlanChange: (Int, Int) -> Unit) {
     var incomeText by remember(plannedIncome) { mutableStateOf(plannedIncome.toString()) }
     var expenseText by remember(plannedExpenses) { mutableStateOf(plannedExpenses.toString()) }
     ScreenColumn("План накоплений", padding) {
+        Text("Мои цели", color = Chocolate, fontWeight = FontWeight.Bold, fontSize = 18.sp)
+        goals.forEach { item ->
+            val selected = item.id == selectedGoalId
+            Card(
+                modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp).clickable { onSelectGoal(item.id) },
+                colors = CardDefaults.cardColors(containerColor = if (selected) PaleTerracotta else Paper),
+                shape = RoundedCornerShape(18.dp),
+                elevation = CardDefaults.cardElevation(defaultElevation = if (selected) 3.dp else 1.dp)
+            ) {
+                Column(Modifier.padding(14.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(item.name, modifier = Modifier.weight(1f), color = Chocolate, fontWeight = FontWeight.SemiBold)
+                        Text(money(item.saved) + " / " + money(item.price), color = Brown, fontSize = 12.sp)
+                    }
+                    Spacer(Modifier.height(8.dp))
+                    val progress = if (item.price > 0) (item.saved.toFloat() / item.price).coerceIn(0f, 1f) else 0f
+                    LinearProgressIndicator(progress = { progress }, modifier = Modifier.fillMaxWidth().height(6.dp), color = Terracotta, trackColor = Line)
+                }
+            }
+        }
+        TextButton(onClick = onAddGoal) { Text("+ Добавить цель", color = Terracotta, fontWeight = FontWeight.Bold) }
+        Spacer(Modifier.height(14.dp))
         Card(colors = CardDefaults.cardColors(containerColor = Paper), shape = RoundedCornerShape(20.dp), modifier = Modifier.fillMaxWidth()) {
             Column(Modifier.padding(18.dp)) {
                 Text("Финансовая цель", color = Muted, fontSize = 13.sp)
@@ -488,7 +700,7 @@ private fun KopilkaApp(store: KopilkaStore) {
 }
 
 @OptIn(ExperimentalLayoutApi::class)
-@Composable private fun AddOperationDialog(initialOperation: Operation?, errorMessage: String?, onDismiss: () -> Unit, onSave: (Operation) -> Unit) {
+@Composable private fun AddOperationDialog(initialOperation: Operation?, goalId: Long, errorMessage: String?, onDismiss: () -> Unit, onSave: (Operation) -> Unit) {
     var type by remember(initialOperation?.id) { mutableStateOf(initialOperation?.type ?: OpType.EXPENSE) }
     var amount by remember(initialOperation?.id) { mutableStateOf(initialOperation?.amount?.toString() ?: "") }
     var category by remember(initialOperation?.id) { mutableStateOf(initialOperation?.category ?: "Покупки") }
@@ -575,7 +787,7 @@ private fun KopilkaApp(store: KopilkaStore) {
                 val value = amount.toIntOrNull()
                 if (value != null && value > 0) {
                     val now = System.currentTimeMillis()
-                    onSave(Operation(initialOperation?.id ?: now, type, value, category, comment, initialOperation?.date ?: now))
+                    onSave(Operation(initialOperation?.id ?: now, type, value, category, comment, initialOperation?.date ?: now, initialOperation?.goalId ?: goalId))
                 }
             }) { Text(if (initialOperation == null) "Сохранить" else "Сохранить изменения", color = Terracotta) }
         },
@@ -583,14 +795,14 @@ private fun KopilkaApp(store: KopilkaStore) {
     )
 }
 
-@Composable private fun GoalDialog(goal: Goal, onDismiss: () -> Unit, onSave: (Goal) -> Unit) {
+@Composable private fun GoalDialog(goal: Goal, isNew: Boolean = false, onDismiss: () -> Unit, onSave: (Goal) -> Unit) {
     var name by remember { mutableStateOf(goal.name) }
     var price by remember { mutableStateOf(goal.price.toString()) }
-    AlertDialog(onDismissRequest = onDismiss, containerColor = Paper, title = { Text("Моя цель", color = Chocolate) }, text = {
+    AlertDialog(onDismissRequest = onDismiss, containerColor = Paper, title = { Text(if (isNew) "Новая цель" else "Моя цель", color = Chocolate) }, text = {
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
             OutlinedTextField(name, { name = it }, label = { Text("Название цели") }, singleLine = true)
             OutlinedTextField(price, { price = it.filter(Char::isDigit) }, label = { Text("Стоимость, ₽") }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number), singleLine = true)
-            Text("Доходы и расходы учитываются отдельно. Баланс меняется только через пополнение и снятие.", color = Muted, fontSize = 12.sp)
+            Text("Доходы и расходы учитываются отдельно. Пополнение и снятие относятся к выбранной цели.", color = Muted, fontSize = 12.sp)
         }
     }, confirmButton = { TextButton(onClick = { val p = price.toIntOrNull(); if (name.isNotBlank() && p != null && p > 0) onSave(goal.copy(name = name.trim(), price = p)) }) { Text("Сохранить", color = Terracotta) } }, dismissButton = { TextButton(onClick = onDismiss) { Text("Отмена", color = Muted) } })
 }
