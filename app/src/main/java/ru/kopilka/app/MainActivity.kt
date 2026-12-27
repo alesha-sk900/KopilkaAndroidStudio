@@ -175,11 +175,14 @@ private data class Operation(
     val id: Long, val type: OpType, val amount: Int, val category: String,
     val comment: String, val date: Long, val goalId: Long = 1L
 )
-private data class Goal(val name: String = "Новая цель", val price: Int = 15000, val saved: Int = 2500, val id: Long = 1L)
+private const val DEFAULT_GOAL_NAME = "Новая цель"
+private data class Goal(val name: String = DEFAULT_GOAL_NAME, val price: Int = 15000, val saved: Int = 2500, val id: Long = 1L)
 
 /** Задание с наградой. Опыт за каждое начисляется один раз; id хранится на устройстве, не меняй его. */
 private enum class Quest(val id: String, val title: String, val description: String, val doneText: String, val xp: Int) {
     FIRST_STEP("first_step", "Первый шаг", "Добавь первую финансовую операцию", "Первая операция записана", 20),
+    OWN_GOAL("own_goal", "Своя мечта", "Дай цели своё название", "У тебя есть своя цель", 20),
+    FIRST_DEPOSIT("first_deposit", "Первое пополнение", "Положи деньги в копилку", "Копилка пополнена первый раз", 20),
     DIARY("diary_10", "Финансовый дневник", "Запиши 10 операций", "В дневнике уже 10 операций", 50),
     FIRST_INCOME("first_income", "Первый доход", "Запиши первый полученный доход", "Первый доход записан", 20),
     HALF_WAY("half_way", "Половина пути", "Накопи 50% цели", "Накоплена половина цели", 70),
@@ -187,6 +190,8 @@ private enum class Quest(val id: String, val title: String, val description: Str
 
     fun isDone(goals: List<Goal>, operations: List<Operation>): Boolean = when (this) {
         FIRST_STEP -> operations.isNotEmpty()
+        OWN_GOAL -> goals.any { it.name != DEFAULT_GOAL_NAME }
+        FIRST_DEPOSIT -> operations.any { it.type == OpType.DEPOSIT }
         DIARY -> operations.size >= 10
         FIRST_INCOME -> operations.any { it.type == OpType.INCOME }
         HALF_WAY -> goals.any { it.price > 0 && it.saved * 2L >= it.price }
@@ -208,7 +213,7 @@ private class KopilkaStore(context: Context) {
     fun saveCompletedQuests(ids: Set<String>) { prefs.edit().putStringSet("completed_quests", ids.toSet()).apply() }
 
     fun loadGoal(): Goal = Goal(
-        prefs.getString("goal_name", "Новая цель") ?: "Новая цель",
+        prefs.getString("goal_name", DEFAULT_GOAL_NAME) ?: DEFAULT_GOAL_NAME,
         prefs.getInt("goal_price", 15000), prefs.getInt("goal_saved", 2500)
     )
     fun saveGoal(goal: Goal) { prefs.edit().putString("goal_name", goal.name).putInt("goal_price", goal.price).putInt("goal_saved", goal.saved).apply() }
@@ -253,7 +258,7 @@ private class KopilkaStore(context: Context) {
             (0 until array.length()).map { index ->
                 val item = array.getJSONObject(index)
                 Goal(
-                    name = item.optString("name", "Новая цель"),
+                    name = item.optString("name", DEFAULT_GOAL_NAME),
                     price = item.optInt("price", 15000).coerceAtLeast(1),
                     saved = item.optInt("saved", 0).coerceAtLeast(0),
                     id = item.optLong("id", index.toLong() + 1L)
