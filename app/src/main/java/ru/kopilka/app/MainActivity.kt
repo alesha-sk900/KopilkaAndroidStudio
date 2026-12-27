@@ -1,6 +1,9 @@
 package ru.kopilka.app
 
+import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.graphics.drawable.ColorDrawable
 import android.os.Bundle
 import androidx.activity.ComponentActivity
@@ -33,6 +36,7 @@ import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.EmojiEvents
 import androidx.compose.material.icons.filled.Flag
 import androidx.compose.material.icons.filled.Home
+import androidx.compose.material.icons.filled.LocalFireDepartment
 import androidx.compose.material.icons.filled.MoreHoriz
 import androidx.compose.material.icons.filled.Palette
 import androidx.compose.material.icons.filled.Payments
@@ -75,11 +79,13 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.content.ContextCompat
 import org.json.JSONArray
 import org.json.JSONObject
 import java.text.NumberFormat
 import java.util.Calendar
 import java.util.Locale
+import java.util.TimeZone
 import kotlin.math.ceil
 import kotlin.random.Random
 
@@ -175,8 +181,14 @@ private data class Operation(
     val id: Long, val type: OpType, val amount: Int, val category: String,
     val comment: String, val date: Long, val goalId: Long = 1L
 )
+/** На сколько запись меняет баланс цели. Доходы и расходы на него не влияют. */
+private fun Operation.balanceChange(): Long = when (type) {
+    OpType.DEPOSIT -> amount.toLong()
+    OpType.WITHDRAWAL -> -amount.toLong()
+    else -> 0L
+}
 private const val DEFAULT_GOAL_NAME = "Новая цель"
-private data class Goal(val name: String = DEFAULT_GOAL_NAME, val price: Int = 15000, val saved: Int = 2500, val id: Long = 1L)
+private data class Goal(val name: String = DEFAULT_GOAL_NAME, val price: Int = 15000, val saved: Int = 0, val id: Long = 1L)
 
 /** Задание с наградой. Опыт за каждое начисляется один раз; id хранится на устройстве, не меняй его. */
 private enum class Quest(val id: String, val title: String, val description: String, val doneText: String, val xp: Int) {
@@ -198,6 +210,48 @@ private enum class Quest(val id: String, val title: String, val description: Str
         GOAL_REACHED -> goals.any { it.price > 0 && it.saved >= it.price }
     }
 }
+/** Задания на день. Они не требуют тратить или придумывать записи: день без трат тоже считается. */
+private enum class DailyQuest(val id: String, val title: String, val description: String, val doneText: String, val xp: Int) {
+    MARK_DAY("daily_mark", "Отметь день", "Запиши операцию или отметь день без трат", "Сегодняшний день отмечен", 10),
+    CHECK_PLAN("daily_plan", "Загляни в план", "Открой вкладку «План»", "План на сегодня просмотрен", 5),
+    CHECK_STATS("daily_stats", "Проверь расходы", "Открой вкладку «Статы»", "Расходы на сегодня проверены", 5)
+}
+
+/** Номер дня по местному времени: меняется в полночь. */
+private fun currentDay(): Long {
+    val now = System.currentTimeMillis()
+    return Math.floorDiv(now + TimeZone.getDefault().getOffset(now), 86_400_000L)
+}
+private fun isToday(time: Long, today: Long): Boolean =
+    Math.floorDiv(time + TimeZone.getDefault().getOffset(time), 86_400_000L) == today
+
+/**
+ * [day] — самый поздний день, за который давали опыт. Если часы перевели назад, новых наград нет,
+ * пока эта дата не наступит снова. [xp] — весь опыт за ежедневные задания.
+ */
+private data class DailyState(
+    val day: Long = 0L, val done: Set<String> = emptySet(),
+    val streak: Int = 0, val lastMarkedDay: Long = 0L, val xp: Int = 0
+) {
+    fun clockMovedBack(today: Long): Boolean = today < day
+    fun isDone(quest: DailyQuest, today: Long): Boolean = today <= day && quest.id in done
+    /** Серия не сгорает, пока сегодняшний день ещё можно отметить. */
+    fun currentStreak(today: Long): Int = if (lastMarkedDay >= today - 1) streak else 0
+    /** Состояние после выполнения или null, если награды сейчас не положено. */
+    fun complete(quest: DailyQuest, today: Long): DailyState? {
+        if (clockMovedBack(today) || isDone(quest, today)) return null
+        val doneToday = if (today == day) done else emptySet()
+        val next = copy(day = today, done = doneToday + quest.id, xp = xp + quest.xp)
+        return if (quest == DailyQuest.MARK_DAY) next.copy(streak = currentStreak(today) + 1, lastMarkedDay = today) else next
+    }
+}
+private fun daysText(count: Int): String = "$count " + when {
+    count % 100 in 11..14 -> "дней"
+    count % 10 == 1 -> "день"
+    count % 10 in 2..4 -> "дня"
+    else -> "дней"
+}
+
 private const val XP_PER_LEVEL = 100
 private fun totalXp(completed: Set<String>): Int = Quest.values().filter { it.id in completed }.sumOf { it.xp }
 private fun levelOf(xp: Int): Int = xp / XP_PER_LEVEL + 1
@@ -212,9 +266,27 @@ private class KopilkaStore(context: Context) {
     fun loadCompletedQuests(): Set<String> = prefs.getStringSet("completed_quests", emptySet())?.toSet() ?: emptySet()
     fun saveCompletedQuests(ids: Set<String>) { prefs.edit().putStringSet("completed_quests", ids.toSet()).apply() }
 
+    fun loadDaily(): DailyState = try {
+        val item = JSONObject(prefs.getString("daily", "{}") ?: "{}")
+        val done = item.optJSONArray("done") ?: JSONArray()
+        DailyState(
+            day = item.optLong("day"), done = (0 until done.length()).map { done.getString(it) }.toSet(),
+            streak = item.optInt("streak"), lastMarkedDay = item.optLong("lastMarkedDay"), xp = item.optInt("xp")
+        )
+    } catch (_: Exception) { DailyState() }
+    fun saveDaily(state: DailyState) {
+        val item = JSONObject().put("day", state.day).put("done", JSONArray(state.done.toList()))
+            .put("streak", state.streak).put("lastMarkedDay", state.lastMarkedDay).put("xp", state.xp)
+        prefs.edit().putString("daily", item.toString()).apply()
+    }
+
+    // Раньше новая копилка начиналась с 2500 ₽, которых никто не вносил. Теперь с нуля.
+    // У тех, кто уже пользовался старой версией без ключа "goals", показанный баланс не меняем.
+    private fun defaultSaved(): Int = if (prefs.all.isEmpty() || prefs.contains("goals")) 0 else 2500
+
     fun loadGoal(): Goal = Goal(
         prefs.getString("goal_name", DEFAULT_GOAL_NAME) ?: DEFAULT_GOAL_NAME,
-        prefs.getInt("goal_price", 15000), prefs.getInt("goal_saved", 2500)
+        prefs.getInt("goal_price", 15000), prefs.getInt("goal_saved", defaultSaved())
     )
     fun saveGoal(goal: Goal) { prefs.edit().putString("goal_name", goal.name).putInt("goal_price", goal.price).putInt("goal_saved", goal.saved).apply() }
 
@@ -317,11 +389,31 @@ private class KopilkaStore(context: Context) {
 }
 
 class MainActivity : ComponentActivity() {
+    private val today = mutableLongStateOf(currentDay())
+    private val clockReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) { today.longValue = currentDay() }
+    }
+
+    override fun onStart() {
+        super.onStart()
+        today.longValue = currentDay()
+        val filter = IntentFilter(Intent.ACTION_TIME_TICK).apply {
+            addAction(Intent.ACTION_TIME_CHANGED)
+            addAction(Intent.ACTION_TIMEZONE_CHANGED)
+        }
+        ContextCompat.registerReceiver(this, clockReceiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
+    }
+
+    override fun onStop() {
+        unregisterReceiver(clockReceiver)
+        super.onStop()
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         val store = KopilkaStore(this)
         applySystemBars(store.loadTheme().palette)
-        setContent { KopilkaApp(store, onThemeChange = { applySystemBars(it.palette) }) }
+        setContent { KopilkaApp(store, today.longValue, onThemeChange = { applySystemBars(it.palette) }) }
     }
 
     /** Значки времени и батареи должны быть видны и на светлой, и на тёмной теме. */
@@ -335,11 +427,11 @@ class MainActivity : ComponentActivity() {
 }
 
 @Composable
-private fun KopilkaApp(store: KopilkaStore, onThemeChange: (KopilkaTheme) -> Unit) {
+private fun KopilkaApp(store: KopilkaStore, today: Long, onThemeChange: (KopilkaTheme) -> Unit) {
     var goals by remember { mutableStateOf(store.loadGoals()) }
     var selectedGoalId by remember { mutableLongStateOf(store.loadSelectedGoalId(goals.first().id).takeIf { id -> goals.any { it.id == id } } ?: goals.first().id) }
     val goal = goals.firstOrNull { it.id == selectedGoalId } ?: goals.first()
-    var operations by remember { mutableStateOf(store.loadOperations(goal.id)) }
+    var operations by remember { mutableStateOf(store.loadOperations(goals.first().id)) }
     var monthlyLimit by remember { mutableIntStateOf(store.loadLimit()) }
     var plannedIncome by remember { mutableIntStateOf(store.loadPlannedIncome()) }
     var plannedExpenses by remember { mutableIntStateOf(store.loadPlannedExpenses()) }
@@ -362,7 +454,17 @@ private fun KopilkaApp(store: KopilkaStore, onThemeChange: (KopilkaTheme) -> Uni
             questsToShow = questsToShow + fresh
         }
     }
-    val xp = totalXp(completedQuests)
+    var daily by remember { mutableStateOf(store.loadDaily()) }
+    fun completeDaily(quest: DailyQuest) {
+        val updated = daily.complete(quest, currentDay()) ?: return
+        daily = updated
+        store.saveDaily(updated)
+        questsToShow = questsToShow + quest.id
+    }
+    LaunchedEffect(operations, today) {
+        if (operations.any { isToday(it.date, today) }) completeDaily(DailyQuest.MARK_DAY)
+    }
+    val xp = totalXp(completedQuests) + daily.xp
 
     val monthOps = operations.filter { sameMonth(it.date, System.currentTimeMillis()) }
     val monthSpent = monthOps.filter { it.type == OpType.EXPENSE }.sumOf { it.amount }
@@ -380,13 +482,17 @@ private fun KopilkaApp(store: KopilkaStore, onThemeChange: (KopilkaTheme) -> Uni
                 NavigationBar(containerColor = Paper, contentColor = Chocolate, tonalElevation = 0.dp) {
                     val items = listOf("Домой", "Операции", "План", "Статы", "Награды", "Темы")
                     val icons = listOf(Icons.Default.Home, Icons.Default.SwapHoriz, Icons.Default.Savings, Icons.Default.Analytics, Icons.Default.EmojiEvents, Icons.Default.Palette)
-                    items.forEachIndexed { index, label -> NavigationBarItem(selected = tab == index, onClick = { tab = index }, icon = { Icon(icons[index], label) }, label = { Text(label, fontSize = 9.sp, maxLines = 1, softWrap = false) }, colors = NavigationBarItemDefaults.colors(selectedIconColor = Terracotta, selectedTextColor = Terracotta, indicatorColor = PaleTerracotta, unselectedIconColor = Muted, unselectedTextColor = Muted)) }
+                    items.forEachIndexed { index, label -> NavigationBarItem(selected = tab == index, onClick = {
+                        tab = index
+                        if (index == 2) completeDaily(DailyQuest.CHECK_PLAN)
+                        if (index == 3) completeDaily(DailyQuest.CHECK_STATS)
+                    }, icon = { Icon(icons[index], label) }, label = { Text(label, fontSize = 9.sp, maxLines = 1, softWrap = false) }, colors = NavigationBarItemDefaults.colors(selectedIconColor = Terracotta, selectedTextColor = Terracotta, indicatorColor = PaleTerracotta, unselectedIconColor = Muted, unselectedTextColor = Muted)) }
                 }
             }
         ) { padding ->
             ThemeBackground(selectedTheme, Modifier.fillMaxSize().padding(bottom = padding.calculateBottomPadding()), topInset = padding.calculateTopPadding())
             when (tab) {
-                0 -> HomeScreen(goal, remaining, operations, monthSpent, monthlyLimit, xp, padding, onAdd = { showAdd = true }, onGoal = { editGoal = true })
+                0 -> HomeScreen(goal, remaining, operations, monthSpent, monthlyLimit, xp, daily, today, padding, onAdd = { showAdd = true }, onGoal = { editGoal = true }, onNoSpend = { completeDaily(DailyQuest.MARK_DAY) })
                 1 -> OperationsScreen(operations, padding, onEdit = { editingOperation = it }, onDelete = { deletingOperation = it }, onAdd = { showAdd = true })
                 2 -> PlanScreen(
                     goal, goals, selectedGoalId, remaining, operations, plannedIncome, plannedExpenses, padding,
@@ -396,20 +502,21 @@ private fun KopilkaApp(store: KopilkaStore, onThemeChange: (KopilkaTheme) -> Uni
                     onPlanChange = { income, expenses -> plannedIncome = income; plannedExpenses = expenses; store.savePlannedIncome(income); store.savePlannedExpenses(expenses) }
                 )
                 3 -> StatsScreen(operations, monthSpent, monthlyLimit, padding, onLimit = { monthlyLimit = it; store.saveLimit(it) })
-                4 -> AchievementsScreen(completedQuests, xp, padding)
+                4 -> AchievementsScreen(completedQuests, xp, daily, today, padding, onNoSpend = { completeDaily(DailyQuest.MARK_DAY) })
                 5 -> ThemeScreen(selectedTheme, padding) { theme ->
                     selectedTheme = theme
                     store.saveTheme(theme)
                     onThemeChange(theme)
                 }
-                else -> HomeScreen(goal, remaining, operations, monthSpent, monthlyLimit, xp, padding, onAdd = { showAdd = true }, onGoal = { editGoal = true })
+                else -> HomeScreen(goal, remaining, operations, monthSpent, monthlyLimit, xp, daily, today, padding, onAdd = { showAdd = true }, onGoal = { editGoal = true }, onNoSpend = { completeDaily(DailyQuest.MARK_DAY) })
             }
         }
 
     if (showAdd || editingOperation != null) {
         val originalOperation = editingOperation
         val operationGoalId = originalOperation?.goalId ?: selectedGoalId
-        val operationGoal = goals.firstOrNull { it.id == operationGoalId } ?: goal
+        // Цель старой записи могла не сохраниться: тогда чужой баланс не трогаем.
+        val operationGoal = goals.firstOrNull { it.id == operationGoalId }
         AddOperationDialog(
             initialOperation = originalOperation,
             goalId = operationGoalId,
@@ -420,26 +527,18 @@ private fun KopilkaApp(store: KopilkaStore, onThemeChange: (KopilkaTheme) -> Uni
                 operationError = null
             },
             onSave = { op ->
-                val balanceBeforeOperation = if (originalOperation == null) operationGoal.saved else when (originalOperation.type) {
-                    OpType.DEPOSIT -> (operationGoal.saved - originalOperation.amount).coerceAtLeast(0)
-                    OpType.WITHDRAWAL -> (operationGoal.saved.toLong() + originalOperation.amount)
-                        .coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
-                    else -> operationGoal.saved
-                }
-                val invalidWithdrawal = op.type == OpType.WITHDRAWAL && op.amount > balanceBeforeOperation
-                val invalidDeposit = op.type == OpType.DEPOSIT &&
-                    op.amount.toLong() + balanceBeforeOperation > Int.MAX_VALUE
-                if (invalidWithdrawal || invalidDeposit) {
-                    operationError = if (invalidWithdrawal) "Снятие превышает накопления этой цели."
-                    else "Сумма превышает допустимый баланс."
+                // Считаем без промежуточной обрезки до нуля, иначе в балансе появляются лишние деньги.
+                val newBalance = (operationGoal?.saved ?: 0).toLong() -
+                    (originalOperation?.balanceChange() ?: 0L) + op.balanceChange()
+                if (operationGoal != null && (newBalance < 0L || newBalance > Int.MAX_VALUE)) {
+                    operationError = when {
+                        newBalance > Int.MAX_VALUE -> "Сумма превышает допустимый баланс."
+                        op.type == OpType.WITHDRAWAL -> "Снятие превышает накопления этой цели."
+                        else -> "Часть этих денег уже снята: не хватает ${money((-newBalance).toInt())}. Сначала измени или удали снятие."
+                    }
                 } else {
                     operationError = null
-                    val updatedBalance = when (op.type) {
-                        OpType.DEPOSIT -> balanceBeforeOperation + op.amount
-                        OpType.WITHDRAWAL -> balanceBeforeOperation - op.amount
-                        else -> balanceBeforeOperation
-                    }
-                    goals = goals.map { if (it.id == operationGoalId) it.copy(saved = updatedBalance) else it }
+                    goals = goals.map { if (it.id == operationGoalId) it.copy(saved = newBalance.toInt()) else it }
                     store.saveGoals(goals)
                     operations = if (originalOperation == null) {
                         (operations + op).sortedByDescending { it.date }
@@ -471,30 +570,49 @@ private fun KopilkaApp(store: KopilkaStore, onThemeChange: (KopilkaTheme) -> Uni
         })
     }
     deletingOperation?.let { old ->
+        val affectedGoal = goals.firstOrNull { it.id == old.goalId }
+        val newBalance = (affectedGoal?.saved ?: 0).toLong() - old.balanceChange()
+        // Если деньги уже сняты, сначала нужно удалить снятие. Когда снятий нет, это расхождение
+        // из старых версий: удалить можно, но баланс не опустится ниже нуля.
+        val blocked = affectedGoal != null && newBalance < 0L &&
+            operations.any { it.type == OpType.WITHDRAWAL && it.goalId == old.goalId }
+        val balanceAfter = newBalance.coerceIn(0L, Int.MAX_VALUE.toLong()).toInt()
         AlertDialog(
             onDismissRequest = { deletingOperation = null },
             containerColor = Paper,
-            title = { Text("Удалить запись?", color = Chocolate, fontWeight = FontWeight.Bold) },
-            text = { Text("${old.category.ifBlank { old.type.title }} · ${money(old.amount)}. Вернуть её будет нельзя.", color = Muted) },
-            confirmButton = { TextButton(onClick = {
-                val affectedGoal = goals.firstOrNull { it.id == old.goalId } ?: goal
-                val correctedBalance = when (old.type) {
-                    OpType.DEPOSIT -> (affectedGoal.saved - old.amount).coerceAtLeast(0)
-                    OpType.WITHDRAWAL -> (affectedGoal.saved.toLong() + old.amount).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
-                    else -> affectedGoal.saved
-                }
-                goals = goals.map { if (it.id == affectedGoal.id) affectedGoal.copy(saved = correctedBalance) else it }
-                store.saveGoals(goals)
-                operations = operations.filterNot { it.id == old.id }
-                store.saveOperations(operations)
-                deletingOperation = null
-            }) { Text("Удалить", color = Red) } },
-            dismissButton = { TextButton(onClick = { deletingOperation = null }) { Text("Отмена", color = Muted) } }
+            title = { Text(if (blocked) "Пока нельзя удалить" else "Удалить запись?", color = Chocolate, fontWeight = FontWeight.Bold) },
+            text = {
+                Text(
+                    if (blocked) "Часть этих денег уже снята из цели «${affectedGoal?.name}»: не хватает ${money((-newBalance).toInt())}. Сначала удали снятие, потом это пополнение."
+                    else buildString {
+                        append("${old.category.ifBlank { old.type.title }} · ${money(old.amount)}. Вернуть её будет нельзя.")
+                        if (old.balanceChange() != 0L) {
+                            if (affectedGoal != null) append("\n\nБаланс цели «${affectedGoal.name}»: ${money(affectedGoal.saved)} → ${money(balanceAfter)}.")
+                            else append("\n\nЦели этой записи уже нет, поэтому балансы не изменятся.")
+                        }
+                    },
+                    color = Muted
+                )
+            },
+            confirmButton = {
+                if (blocked) TextButton(onClick = { deletingOperation = null }) { Text("Понятно", color = Terracotta) }
+                else TextButton(onClick = {
+                    if (affectedGoal != null) {
+                        goals = goals.map { if (it.id == affectedGoal.id) it.copy(saved = balanceAfter) else it }
+                        store.saveGoals(goals)
+                    }
+                    operations = operations.filterNot { it.id == old.id }
+                    store.saveOperations(operations)
+                    deletingOperation = null
+                }) { Text("Удалить", color = Red) }
+            },
+            dismissButton = if (blocked) null else ({ TextButton(onClick = { deletingOperation = null }) { Text("Отмена", color = Muted) } })
         )
     }
-    val finishedQuests = Quest.values().filter { it.id in questsToShow }
+    val finishedQuests = DailyQuest.values().filter { it.id in questsToShow }.map { Reward(it.title, it.doneText, it.xp) } +
+        Quest.values().filter { it.id in questsToShow }.map { Reward(it.title, it.doneText, it.xp) }
     if (finishedQuests.isNotEmpty() && !showAdd && editingOperation == null) {
-        QuestDoneDialog(finishedQuests, xp, onDismiss = { questsToShow = emptyList() })
+        QuestDoneDialog(finishedQuests, xp, streak = if (DailyQuest.MARK_DAY.id in questsToShow) daily.currentStreak(today) else 0, onDismiss = { questsToShow = emptyList() })
     }
         }
     }
@@ -669,7 +787,9 @@ private fun DrawScope.drawLavender(preview: Boolean) {
     }
 }
 
-@Composable private fun QuestDoneDialog(quests: List<Quest>, xp: Int, onDismiss: () -> Unit) {
+private data class Reward(val title: String, val doneText: String, val xp: Int)
+
+@Composable private fun QuestDoneDialog(quests: List<Reward>, xp: Int, streak: Int, onDismiss: () -> Unit) {
     val gained = quests.sumOf { it.xp }
     val levelUp = levelOf(xp) > levelOf(xp - gained)
     val scale = remember { Animatable(0.4f) }
@@ -713,6 +833,7 @@ private fun DrawScope.drawLavender(preview: Boolean) {
                         XpBadge(quest.xp)
                     }
                 }
+                if (streak > 0) Text("Серия: ${daysText(streak)} подряд", color = Terracotta, fontWeight = FontWeight.Bold)
                 if (levelUp) Text("Новый уровень: ${levelOf(xp)}!", color = Green, fontWeight = FontWeight.Bold, fontSize = 16.sp)
                 LevelCard(xp)
             }
@@ -721,6 +842,28 @@ private fun DrawScope.drawLavender(preview: Boolean) {
             Button(onClick = onDismiss, modifier = Modifier.fillMaxWidth()) { Text("Отлично!") }
         }
     )
+}
+
+@Composable private fun DailyCard(daily: DailyState, today: Long, onNoSpend: () -> Unit) {
+    val streak = daily.currentStreak(today)
+    SoftCard {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Text("Задания на сегодня", fontWeight = FontWeight.Bold)
+                Text("Выполнено ${DailyQuest.values().count { daily.isDone(it, today) }} из ${DailyQuest.values().size}", color = Muted, fontSize = 13.sp)
+            }
+            Icon(Icons.Default.LocalFireDepartment, null, tint = if (streak > 0) Terracotta else Muted, modifier = Modifier.size(22.dp))
+            Spacer(Modifier.width(4.dp))
+            Text(if (streak > 0) "${daysText(streak)} подряд" else "Начни серию", fontWeight = FontWeight.Bold, fontSize = 13.sp)
+        }
+        if (daily.clockMovedBack(today)) {
+            Spacer(Modifier.height(8.dp))
+            Text("Дата на телефоне раньше последнего засчитанного дня. Проверь дату: новые задания появятся после него.", color = Red, fontSize = 13.sp)
+        } else if (!daily.isDone(DailyQuest.MARK_DAY, today)) {
+            Spacer(Modifier.height(10.dp))
+            OutlinedButton(onClick = onNoSpend, modifier = Modifier.fillMaxWidth()) { Text("Сегодня без трат") }
+        }
+    }
 }
 
 @Composable private fun XpBadge(xp: Int) {
@@ -738,7 +881,7 @@ private fun DrawScope.drawLavender(preview: Boolean) {
     })
 }
 
-@Composable private fun HomeScreen(goal: Goal, remaining: Int, operations: List<Operation>, spent: Int, limit: Int, xp: Int, padding: PaddingValues, onAdd: () -> Unit, onGoal: () -> Unit) {
+@Composable private fun HomeScreen(goal: Goal, remaining: Int, operations: List<Operation>, spent: Int, limit: Int, xp: Int, daily: DailyState, today: Long, padding: PaddingValues, onAdd: () -> Unit, onGoal: () -> Unit, onNoSpend: () -> Unit) {
     val palette = LocalKopilkaPalette.current
     ScreenColumn("Копилка", padding) {
         Text("Твоя цель становится ближе", color = Muted, fontSize = 14.sp)
@@ -783,6 +926,8 @@ private fun DrawScope.drawLavender(preview: Boolean) {
         }
         Spacer(Modifier.height(12.dp))
         LevelCard(xp)
+        Spacer(Modifier.height(12.dp))
+        DailyCard(daily, today, onNoSpend)
         Spacer(Modifier.height(12.dp))
         Row(Modifier.height(IntrinsicSize.Min), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
             ActionTile("Добавить запись", "Доход или расход", Icons.Default.Add, Modifier.weight(1f).fillMaxHeight(), onAdd)
@@ -1030,17 +1175,28 @@ private fun operationIcon(op: Operation): ImageVector = when (op.category) {
     }
 }
 
-@Composable private fun AchievementsScreen(completed: Set<String>, xp: Int, padding: PaddingValues) {
+@Composable private fun AchievementsScreen(completed: Set<String>, xp: Int, daily: DailyState, today: Long, padding: PaddingValues, onNoSpend: () -> Unit) {
     ScreenColumn("Задания и награды", padding) {
         Text("Небольшие шаги тоже считаются", color = Muted)
         Spacer(Modifier.height(14.dp))
         LevelCard(xp)
-        SectionTitle("Выполнено ${Quest.values().count { it.id in completed }} из ${Quest.values().size}")
-        Quest.values().forEach { QuestCard(it, it.id in completed) }
-        Text("Опыт за каждое задание начисляется один раз.", color = Muted, fontSize = 12.sp)
+        SectionTitle("Каждый день")
+        DailyCard(daily, today, onNoSpend)
+        Spacer(Modifier.height(10.dp))
+        DailyQuest.values().forEach { quest ->
+            val done = daily.isDone(quest, today)
+            QuestCard(quest.title, if (done) quest.doneText else quest.description, quest.xp, done)
+        }
+        Text("Обновляются в полночь. Серия растёт, когда день отмечен.", color = Muted, fontSize = 12.sp)
+        SectionTitle("Достижения: ${Quest.values().count { it.id in completed }} из ${Quest.values().size}")
+        Quest.values().forEach { quest ->
+            val done = quest.id in completed
+            QuestCard(quest.title, if (done) quest.doneText else quest.description, quest.xp, done)
+        }
+        Text("Опыт за каждое достижение начисляется один раз.", color = Muted, fontSize = 12.sp)
     }
 }
-@Composable private fun QuestCard(quest: Quest, done: Boolean) {
+@Composable private fun QuestCard(title: String, text: String, xp: Int, done: Boolean) {
     SoftCard(Modifier.padding(bottom = 10.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Box(Modifier.size(40.dp).background(if (done) Terracotta else PaleTerracotta, CircleShape), contentAlignment = Alignment.Center) {
@@ -1051,11 +1207,11 @@ private fun operationIcon(op: Operation): ImageVector = when (op.category) {
             }
             Spacer(Modifier.width(12.dp))
             Column(Modifier.weight(1f)) {
-                Text(quest.title, color = Chocolate, fontWeight = FontWeight.Bold)
-                Text(if (done) quest.doneText else quest.description, color = Muted, fontSize = 13.sp)
+                Text(title, color = Chocolate, fontWeight = FontWeight.Bold)
+                Text(text, color = Muted, fontSize = 13.sp)
             }
             Spacer(Modifier.width(8.dp))
-            XpBadge(quest.xp)
+            XpBadge(xp)
         }
     }
 }
